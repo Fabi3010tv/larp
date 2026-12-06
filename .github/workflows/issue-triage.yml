@@ -22,7 +22,8 @@ jobs:
             const labels = [];
 
             if (/Windows \(AMD Radeon\)|-amd\b|\bRX\s*[679]\d{2,3}|\bRDNA\s*[234]/i.test(text)) labels.push('amd');
-            if (/Linux \/ SteamOS \/ Proton|\bproton\b|\bvkd3d\b|\bRADV\b|\bSteamOS\b/i.test(text)) labels.push('linux-proton');
+            // Match "Linux / SteamOS / Proton" from the channel dropdown only, not the checklist text
+            if (/^### Platform & Release Channel[\s\S]*?Linux \/ SteamOS \/ Proton|Linux \/ SteamOS \/ Proton(?!.*Pre-Submission)/i.test(text)) labels.push('linux-proton');
             if (/Windows \(NVIDIA\)|\bRTX\s*[2345]\d{2,3}/i.test(text)) labels.push('windows-nvidia');
 
             const isBug = (issue.labels || []).some(l => l.name === 'bug') || /^\[Bug\]/i.test(issue.title || '');

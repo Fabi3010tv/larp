@@ -13,6 +13,12 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
     DisplayConfigGetDeviceInfo,
 };
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_Get_Device_IDW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces,
+    SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    SP_DEVINFO_DATA, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -21,7 +27,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{Interface, PCWSTR, w, GUID};
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
@@ -1837,16 +1843,138 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> O
     };
     // SAFETY: the header starts a writable packet of its declared size.
     let status = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) };
-    if status != 0 {
+    let display_config_path = if status == 0 {
+        // Convert fixed array to slice (find null terminator)
+        let end = name.adapterDevicePath.iter().position(|&c| c == 0).unwrap_or(name.adapterDevicePath.len());
+        Some(&name.adapterDevicePath[..end])
+    } else {
         tracing::debug!(status, "host adapter: no display device interface path");
-        return None;
-    }
+        None
+    };
+
+    // Try to get the stable PNP Device Instance ID (same for all LUIDs of the same physical GPU).
+    // This fixes cache key instability when Windows exposes multiple DXGI adapters for one GPU.
+    let pnp_instance_id = get_pnp_instance_id_for_adapter(desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision);
+
     // SAFETY: DXGI accepts this IID to report the selected adapter's driver
     // package version, shared by its D3D9, D3D11 and D3D12 UMDs since WDDM 2.3.
     let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
         .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
         .ok()? as u64;
-    adapter_identity(&desc, &name.adapterDevicePath, driver, pix)
+
+    // Prefer PNP Instance ID for stable cache key; fall back to DisplayConfig path.
+    let identity_path = pnp_instance_id.as_deref().or(display_config_path);
+    adapter_identity(&desc, identity_path.unwrap_or(&[]), driver, pix)
+}
+
+/// Returns the PNP Device Instance ID (e.g., "PCI\VEN_10DE&DEV_2486&SUBSYS_147A10DE&REV_A1\4&1FC990D7&0&0019")
+/// for the display adapter matching the given hardware IDs. This ID is stable across reboots and across
+/// multiple DXGI adapters representing the same physical GPU.
+fn get_pnp_instance_id_for_adapter(vendor_id: u32, device_id: u32, _subsys_id: u32, _revision: u32) -> Option<Vec<u16>> {
+    // GUID_DEVINTERFACE_DISPLAY_ADAPTER = {5b45201d-f2f2-4f3b-85bb-ff00c67c9b6e}
+    let guid = GUID::from_u128(0x5b45201d_f2f2_4f3b_85bb_ff00c67c9b6e_u128);
+
+    // Get device interface list for display adapters
+    let dev_info = unsafe {
+        SetupDiGetClassDevsW(
+            Some(&guid),
+            None,
+            None,
+            DIGCF_DEVICEINTERFACE | DIGCF_PRESENT,
+        )
+    };
+    let dev_info = dev_info.ok()?;
+
+    let mut interface_data = SP_DEVICE_INTERFACE_DATA {
+        cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+        ..Default::default()
+    };
+
+    let mut index = 0u32;
+    while unsafe { SetupDiEnumDeviceInterfaces(dev_info, None, &guid, index, &mut interface_data) }.is_ok() {
+        // Get required size for detail data
+        let mut required_size = 0u32;
+        unsafe {
+            let _ = SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &interface_data,
+                None,
+                0,
+                Some(&mut required_size),
+                None,
+            );
+        };
+
+        // Allocate and get detail data
+        let mut detail_data = vec![0u8; required_size as usize];
+        let detail_ptr = detail_data.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+        unsafe {
+            (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+        }
+
+        let mut dev_info_data = SP_DEVINFO_DATA {
+            cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+
+        if unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &interface_data,
+                Some(detail_ptr),
+                required_size,
+                None,
+                Some(&mut dev_info_data),
+            )
+        }.is_ok() {
+            // Get the device instance ID
+            let mut instance_id_buf = [0u16; 260]; // MAX_DEVICE_ID_LEN
+            let cr = unsafe {
+                CM_Get_Device_IDW(
+                    dev_info_data.DevInst,
+                    &mut instance_id_buf,
+                    0,
+                )
+            };
+            if cr.0 == 0 { // CR_SUCCESS = 0
+                // Parse the instance ID to extract VEN/DEV and match with our adapter
+                let end = instance_id_buf.iter().position(|&c| c == 0).unwrap_or(instance_id_buf.len());
+                let instance_id_str = String::from_utf16_lossy(&instance_id_buf[..end]);
+                
+                // Instance ID format: PCI\VEN_XXXX&DEV_XXXX&SUBSYS_XXXX&REV_XX\...
+                if let Some(ven_dev) = parse_ven_dev_from_instance_id(&instance_id_str) {
+                    if ven_dev.0 == vendor_id && ven_dev.1 == device_id {
+                        // Found matching adapter - return the PNP instance ID
+                        let instance_id = instance_id_buf[..end].to_vec();
+                        let _ = unsafe { SetupDiDestroyDeviceInfoList(dev_info) };
+                        return Some(instance_id);
+                    }
+                }
+            }
+        }
+
+        index += 1;
+    }
+
+    let _ = unsafe { SetupDiDestroyDeviceInfoList(dev_info) };
+    None
+}
+
+/// Parses VEN and DEV from a PNP instance ID string like "PCI\VEN_10DE&DEV_2486&SUBSYS_147A10DE&REV_A1\4&1FC990D7&0&0019"
+fn parse_ven_dev_from_instance_id(instance_id: &str) -> Option<(u32, u32)> {
+    // Find the PCI\ part
+    let pci_part = instance_id.strip_prefix("PCI\\")?;
+    // Split by & to get VEN_XXXX and DEV_XXXX
+    let mut ven = None;
+    let mut dev = None;
+    for part in pci_part.split('&') {
+        if let Some(rest) = part.strip_prefix("VEN_") {
+            ven = u32::from_str_radix(rest, 16).ok();
+        } else if let Some(rest) = part.strip_prefix("DEV_") {
+            dev = u32::from_str_radix(rest, 16).ok();
+        }
+    }
+    ven.zip(dev)
 }
 
 fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: bool) -> Option<WindowsIdentity> {
