@@ -9,6 +9,10 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_Get_Device_IDW, DIGCF_PRESENT, GUID_DEVCLASS_DISPLAY, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
+    SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
     DisplayConfigGetDeviceInfo,
@@ -2638,7 +2642,9 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> O
     // SAFETY: the live adapter fills a descriptor with value fields.
     let desc = unsafe { adapter.GetDesc1() }.ok()?;
     // The LUID addresses this adapter in the current boot. Windows returns a
-    // device interface path, which identifies the instance across boots.
+    // device interface path, which identifies the instance across boots — but
+    // one physical GPU exposed as two DXGI adapters has two LUIDs and two
+    // paths, so the PNP instance ID below is preferred.
     let mut name = DISPLAYCONFIG_ADAPTER_NAME {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
@@ -2650,16 +2656,122 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> O
     };
     // SAFETY: the header starts a writable packet of its declared size.
     let status = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) };
-    if status != 0 {
+    // The identity hash reads up to a NUL terminator, so the slice keeps it.
+    let display_config_path = (status == 0)
+        .then(|| name.adapterDevicePath.iter().position(|&unit| unit == 0))
+        .flatten()
+        .filter(|&end| end != 0)
+        .map(|end| &name.adapterDevicePath[..=end]);
+    if display_config_path.is_none() {
         tracing::debug!(status, "host adapter: no display device interface path");
-        return None;
     }
     // SAFETY: DXGI accepts this IID to report the selected adapter's driver
     // package version, shared by its D3D9, D3D11 and D3D12 UMDs since WDDM 2.3.
     let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
         .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
         .ok()? as u64;
-    adapter_identity(&desc, &name.adapterDevicePath, driver, pix)
+    let path = match pnp_instance_id_for_adapter(desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision) {
+        Some(instance_id) => instance_id,
+        None => display_config_path?.to_vec(),
+    };
+    adapter_identity(&desc, &path, driver, pix)
+}
+
+/// The NUL-terminated PNP device instance ID of the present display adapter
+/// that names the same vendor, device, subsystem and revision as the one
+/// asked for: stable across boots and the same for every DXGI adapter
+/// (LUID) of one physical GPU. An adapter whose instance ID omits the
+/// subsystem or revision still matches on vendor and device, and is only
+/// taken when no adapter matches them exactly.
+fn pnp_instance_id_for_adapter(vendor_id: u32, device_id: u32, subsystem: u32, revision: u32) -> Option<Vec<u16>> {
+    // SAFETY: the display class GUID is a valid class, and the call's other
+    // arguments follow its documentation; a failure is checked for.
+    let dev_info = unsafe { SetupDiGetClassDevsW(Some(&GUID_DEVCLASS_DISPLAY), None, None, DIGCF_PRESENT) }.ok()?;
+    let mut fallback = None;
+    let mut index = 0;
+    let found = loop {
+        let mut device = SP_DEVINFO_DATA { cbSize: size_of::<SP_DEVINFO_DATA>() as u32, ..Default::default() };
+        // SAFETY: `dev_info` is live, and `device` is writable for the index
+        // and its declared size; the end of the list is the expected error.
+        if unsafe { SetupDiEnumDeviceInfo(dev_info, index, &mut device) }.is_err() {
+            break None;
+        }
+        index += 1;
+        // MAX_DEVICE_ID_LEN: every instance ID Windows hands out fits.
+        let mut instance = [0u16; 260];
+        // SAFETY: `device` is live, and `instance` is writable for its length.
+        let status = unsafe { CM_Get_Device_IDW(device.DevInst, &mut instance, 0) };
+        if status.0 != 0 {
+            // CR_SUCCESS
+            continue;
+        }
+        let Some(end) = instance.iter().position(|&unit| unit == 0).filter(|&end| end != 0) else {
+            continue;
+        };
+        let Some(ids) = parse_pci_instance_ids(&String::from_utf16_lossy(&instance[..end])) else {
+            continue;
+        };
+        // Keep the NUL: the identity hash reads up to it.
+        let instance = instance[..=end].to_vec();
+        if instance_ids_match(ids, vendor_id, device_id, subsystem, revision) {
+            break Some(instance);
+        }
+        fallback.get_or_insert(instance);
+    };
+    // SAFETY: `dev_info` came from `SetupDiGetClassDevsW` and is not freed above.
+    let _ = unsafe { SetupDiDestroyDeviceInfoList(dev_info) };
+    found.or(fallback)
+}
+
+/// A `PCI\VEN_..&DEV_..&SUBSYS_..&REV_..` instance ID's hardware IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PciInstanceIds {
+    vendor: u32,
+    device: u32,
+    /// The whole `SUBSYS_SSSSVVVV` value (`0x147A10DE`), as DXGI reports it.
+    subsystem: Option<u32>,
+    revision: Option<u32>,
+}
+
+/// Reads the vendor, device, subsystem and revision out of a PNP device
+/// instance ID such as
+/// `PCI\VEN_10DE&DEV_2486&SUBSYS_147A10DE&REV_A1\4&1FC990D7&0&0019`.
+/// `None` for an instance ID that is not on the PCI bus, or that names no
+/// vendor and device.
+fn parse_pci_instance_ids(instance_id: &str) -> Option<PciInstanceIds> {
+    let pci_part = instance_id.strip_prefix("PCI\\")?;
+    let mut ids = PciInstanceIds { vendor: 0, device: 0, subsystem: None, revision: None };
+    for part in pci_part.split('&') {
+        // The revision is the last `&` field before the instance's own suffix.
+        let part = part.split('\\').next().unwrap_or(part);
+        if let Some(rest) = part.strip_prefix("VEN_") {
+            ids.vendor = u32::from_str_radix(rest, 16).ok()?;
+        } else if let Some(rest) = part.strip_prefix("DEV_") {
+            ids.device = u32::from_str_radix(rest, 16).ok()?;
+        } else if let Some(rest) = part.strip_prefix("SUBSYS_") {
+            // `SSSSVVVV`: the subsystem ID and its vendor, as DXGI reports them.
+            ids.subsystem = u32::from_str_radix(rest, 16).ok();
+        } else if let Some(rest) = part.strip_prefix("REV_") {
+            ids.revision = u32::from_str_radix(rest, 16).ok();
+        }
+    }
+    (ids.vendor != 0 && ids.device != 0).then_some(ids)
+}
+
+/// Whether a `SUBSYS_SSSSVVVV` value and a `DXGI_ADAPTER_DESC1::SubSysId` name
+/// the same card. DXGI reports the whole value (`0x147A10DE`), while some
+/// drivers report only its `SSSS` half (`0x147A`).
+fn subsystem_ids_match(instance: u32, desc: u32) -> bool {
+    instance == desc || instance >> 16 == desc
+}
+
+/// Whether an instance ID's hardware IDs are those of the adapter described
+/// by `desc`.
+fn instance_ids_match(ids: PciInstanceIds, vendor: u32, device: u32, subsystem: u32, revision: u32) -> bool {
+    ids.vendor == vendor
+        && ids.device == device
+        && ids.subsystem.is_none_or(|id| subsystem_ids_match(id, subsystem))
+        && ids.revision.is_none_or(|id| id == revision & 0xff)
 }
 
 fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: bool) -> Option<WindowsIdentity> {
@@ -2698,6 +2810,52 @@ fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
     assert!(adapter_identity(&desc, &[0], 1, false).is_none());
     assert!(adapter_identity(&desc, &[65], 1, false).is_none());
     assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn a_device_instance_path_without_its_terminator_is_no_identity() {
+    // Both the PNP and the DisplayConfig path must keep their NUL: the hash
+    // reads up to it, and without one the blob store stays in memory and
+    // every start recompiles every pipeline.
+    let desc = DXGI_ADAPTER_DESC1 { VendorId: 1, DeviceId: 2, ..Default::default() };
+    assert!(adapter_identity(&desc, &[65, 66], 1, false).is_none());
+    assert!(adapter_identity(&desc, &[65, 66, 0], 1, false).is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn pnp_instance_ids_are_read_from_the_pci_fields() {
+    let ids = parse_pci_instance_ids("PCI\\VEN_10DE&DEV_2486&SUBSYS_147A10DE&REV_A1\\4&1FC990D7&0&0019")
+        .expect("a PCI display adapter's instance ID");
+    assert_eq!(
+        ids,
+        PciInstanceIds { vendor: 0x10de, device: 0x2486, subsystem: Some(0x147a_10de), revision: Some(0xa1) }
+    );
+    // Not on the PCI bus, or no vendor and device: no PNP identity.
+    assert!(parse_pci_instance_ids("ROOT\\LUMENDRIVER\\0000").is_none());
+    assert!(parse_pci_instance_ids("PCI\\SUBSYS_147A10DE").is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn pnp_instance_ids_match_the_subsystem_and_revision_when_they_have_them() {
+    let exact = parse_pci_instance_ids("PCI\\VEN_10DE&DEV_2486&SUBSYS_147A10DE&REV_A1\\4&1FC990D7&0&0019")
+        .expect("a PCI display adapter's instance ID");
+    // DXGI reports the whole `SUBSYS_SSSSVVVV` value for this card.
+    assert!(instance_ids_match(exact, 0x10de, 0x2486, 0x147a_10de, 0xa1));
+    // A driver that reports only the `SSSS` half still matches.
+    assert!(instance_ids_match(exact, 0x10de, 0x2486, 0x147a, 0xa1));
+    // The same board sold by another subsystem vendor, and another board of
+    // the same model, are other cards.
+    assert!(!instance_ids_match(exact, 0x10de, 0x2486, 0x147a_1028, 0xa1));
+    assert!(!instance_ids_match(exact, 0x10de, 0x2486, 0x1043_10de, 0xa1));
+    assert!(!instance_ids_match(exact, 0x10de, 0x2486, 0x147a_10de, 0xa2));
+    // A card whose instance ID omits the subsystem and revision matches on
+    // the two IDs that are there.
+    let bare = parse_pci_instance_ids("PCI\\VEN_1002&DEV_73BF\\4&1FC990D7&0&0019").expect("a PCI instance ID");
+    assert!(instance_ids_match(bare, 0x1002, 0x73bf, 0x1dae, 0xc1));
+    assert!(!instance_ids_match(bare, 0x1002, 0x73ff, 0x1dae, 0xc1));
 }
 
 fn create() -> windows::core::Result<Host> {
